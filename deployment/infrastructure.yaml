@@ -1,0 +1,507 @@
+# Infrastructure as Code for Favorita Retail Forecasting Platform
+# This file defines the infrastructure requirements and deployment configuration
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: favorita-forecasting-config
+  namespace: ml-platform
+data:
+  # Databricks Configuration
+  databricks:
+    workspace_url: "${DATABRICKS_WORKSPACE_URL}"
+    catalog: "ml_retail_prod"
+    schema: "favorita_forecasting"
+    
+  # Compute Configuration
+  compute:
+    # Training Cluster
+    training_cluster:
+      name: "favorita-training-cluster"
+      spark_version: "14.3.x-scala2.12"
+      node_type_id: "i3.xlarge"
+      driver_node_type_id: "i3.xlarge"
+      num_workers: 4
+      auto_scale:
+        min_workers: 2
+        max_workers: 8
+      auto_termination_minutes: 30
+      spark_conf:
+        "spark.databricks.delta.preview.enabled": "true"
+        "spark.databricks.delta.retentionDurationCheck.enabled": "false"
+        "spark.sql.adaptive.enabled": "true"
+        "spark.sql.adaptive.coalescePartitions.enabled": "true"
+      
+    # Inference Cluster (Smaller for serving)
+    inference_cluster:
+      name: "favorita-inference-cluster"
+      spark_version: "14.3.x-scala2.12"
+      node_type_id: "i3.large"
+      driver_node_type_id: "i3.large"
+      num_workers: 2
+      auto_scale:
+        min_workers: 1
+        max_workers: 4
+      auto_termination_minutes: 15
+
+  # Model Serving Configuration
+  model_serving:
+    endpoint_name: "favorita-forecasting-endpoint"
+    model_name: "favorita_sales_forecasting"
+    model_version: "Champion"
+    compute_config:
+      served_models:
+        - model_name: "favorita_sales_forecasting"
+          model_version: "Champion"
+          workload_size: "Small"
+          scale_to_zero_enabled: true
+          workload_type: "CPU"
+    traffic_config:
+      routes:
+        - served_model_name: "favorita_sales_forecasting-Champion"
+          traffic_percentage: 100
+
+  # Workflow Configuration
+  workflows:
+    # Daily Data Ingestion
+    data_ingestion:
+      name: "favorita-daily-ingestion"
+      schedule: "0 2 * * *"  # Daily at 2 AM
+      timeout_seconds: 3600
+      max_concurrent_runs: 1
+      tasks:
+        - task_key: "ingest_data"
+          notebook_task:
+            notebook_path: "/Workspace/favorita-retail-forecasting/notebooks/01_data_ingestion"
+            base_parameters:
+              force_refresh: "false"
+          existing_cluster_id: "${TRAINING_CLUSTER_ID}"
+          timeout_seconds: 1800
+          
+        - task_key: "validate_quality"
+          notebook_task:
+            notebook_path: "/Workspace/favorita-retail-forecasting/notebooks/02_data_quality"
+          depends_on:
+            - task_key: "ingest_data"
+          existing_cluster_id: "${TRAINING_CLUSTER_ID}"
+          timeout_seconds: 1200
+    
+    # Weekly Model Retraining
+    model_retraining:
+      name: "favorita-weekly-retraining"
+      schedule: "0 4 * * 0"  # Weekly on Sunday at 4 AM
+      timeout_seconds: 7200
+      max_concurrent_runs: 1
+      tasks:
+        - task_key: "feature_engineering"
+          notebook_task:
+            notebook_path: "/Workspace/favorita-retail-forecasting/notebooks/03_feature_engineering"
+          existing_cluster_id: "${TRAINING_CLUSTER_ID}"
+          timeout_seconds: 2400
+          
+        - task_key: "model_training"
+          notebook_task:
+            notebook_path: "/Workspace/favorita-retail-forecasting/notebooks/04_model_training"
+          depends_on:
+            - task_key: "feature_engineering"
+          existing_cluster_id: "${TRAINING_CLUSTER_ID}"
+          timeout_seconds: 3600
+          
+        - task_key: "model_validation"
+          notebook_task:
+            notebook_path: "/Workspace/favorita-retail-forecasting/notebooks/05_model_validation"
+          depends_on:
+            - task_key: "model_training"
+          existing_cluster_id: "${TRAINING_CLUSTER_ID}"
+          timeout_seconds: 1800
+    
+    # Daily Batch Inference
+    batch_inference:
+      name: "favorita-daily-inference"
+      schedule: "0 6 * * *"  # Daily at 6 AM
+      timeout_seconds: 1800
+      max_concurrent_runs: 1
+      tasks:
+        - task_key: "batch_predictions"
+          notebook_task:
+            notebook_path: "/Workspace/favorita-retail-forecasting/notebooks/06_batch_inference"
+          existing_cluster_id: "${INFERENCE_CLUSTER_ID}"
+          timeout_seconds: 1200
+
+  # Monitoring and Alerting
+  monitoring:
+    # Data Quality Monitoring
+    data_quality_alerts:
+      enabled: true
+      check_frequency: "daily"
+      alert_channels:
+        - type: "email"
+          recipients: ["ml-team@company.com"]
+        - type: "slack"
+          webhook_url: "${SLACK_WEBHOOK_URL}"
+          channel: "#ml-alerts"
+      thresholds:
+        critical_issues: 0
+        failed_checks_percentage: 5.0
+        data_freshness_hours: 25
+    
+    # Model Performance Monitoring
+    model_performance_alerts:
+      enabled: true
+      check_frequency: "daily"
+      metrics:
+        - name: "rmse"
+          threshold: 0.5
+          comparison: "greater_than"
+        - name: "prediction_drift"
+          threshold: 0.2
+          comparison: "greater_than"
+      alert_channels:
+        - type: "email"
+          recipients: ["ml-team@company.com"]
+        - type: "pagerduty"
+          integration_key: "${PAGERDUTY_INTEGRATION_KEY}"
+
+  # Security Configuration
+  security:
+    # Secret Scopes
+    secret_scopes:
+      - name: "favorita-forecasting"
+        secrets:
+          - key: "kaggle-username"
+            description: "Kaggle API username"
+          - key: "kaggle-key"
+            description: "Kaggle API key"
+          - key: "openai-api-key"
+            description: "OpenAI API key for LLM features"
+          - key: "slack-webhook-url"
+            description: "Slack webhook URL for alerts"
+          - key: "pagerduty-integration-key"
+            description: "PagerDuty integration key"
+    
+    # Access Control
+    permissions:
+      catalog_permissions:
+        - principal: "ml-team"
+          privileges: ["USE_CATALOG", "USE_SCHEMA", "CREATE_TABLE", "SELECT", "MODIFY"]
+        - principal: "data-scientists"
+          privileges: ["USE_CATALOG", "USE_SCHEMA", "SELECT"]
+        - principal: "business-users"
+          privileges: ["USE_CATALOG", "USE_SCHEMA", "SELECT"]
+      
+      volume_permissions:
+        - principal: "ml-team"
+          privileges: ["READ_VOLUME", "WRITE_VOLUME"]
+        - principal: "data-scientists"
+          privileges: ["READ_VOLUME"]
+      
+      model_permissions:
+        - principal: "ml-team"
+          privileges: ["EXECUTE", "MODIFY"]
+        - principal: "application-service-principal"
+          privileges: ["EXECUTE"]
+
+  # Resource Limits and Quotas
+  resource_limits:
+    max_clusters: 10
+    max_concurrent_jobs: 5
+    storage_quota_gb: 1000
+    compute_quota_dbu_hours: 1000
+
+---
+# Terraform Configuration for Infrastructure Provisioning
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: terraform-config
+data:
+  main.tf: |
+    terraform {
+      required_providers {
+        databricks = {
+          source  = "databricks/databricks"
+          version = "~> 1.0"
+        }
+      }
+    }
+    
+    provider "databricks" {
+      host  = var.databricks_workspace_url
+      token = var.databricks_token
+    }
+    
+    # Variables
+    variable "databricks_workspace_url" {
+      description = "Databricks workspace URL"
+      type        = string
+    }
+    
+    variable "databricks_token" {
+      description = "Databricks access token"
+      type        = string
+      sensitive   = true
+    }
+    
+    # Create Catalog
+    resource "databricks_catalog" "ml_retail_prod" {
+      name    = "ml_retail_prod"
+      comment = "Production catalog for retail ML workloads"
+      
+      properties = {
+        purpose = "retail_forecasting"
+      }
+    }
+    
+    # Create Schema
+    resource "databricks_schema" "favorita_forecasting" {
+      catalog_name = databricks_catalog.ml_retail_prod.name
+      name         = "favorita_forecasting"
+      comment      = "Schema for Favorita retail forecasting platform"
+      
+      properties = {
+        project = "favorita_forecasting"
+      }
+    }
+    
+    # Create Volumes
+    resource "databricks_volume" "raw_data" {
+      name         = "raw_data"
+      catalog_name = databricks_catalog.ml_retail_prod.name
+      schema_name  = databricks_schema.favorita_forecasting.name
+      volume_type  = "MANAGED"
+      comment      = "Raw data storage for Favorita forecasting"
+    }
+    
+    resource "databricks_volume" "processed_data" {
+      name         = "processed_data"
+      catalog_name = databricks_catalog.ml_retail_prod.name
+      schema_name  = databricks_schema.favorita_forecasting.name
+      volume_type  = "MANAGED"
+      comment      = "Processed data storage"
+    }
+    
+    resource "databricks_volume" "models" {
+      name         = "models"
+      catalog_name = databricks_catalog.ml_retail_prod.name
+      schema_name  = databricks_schema.favorita_forecasting.name
+      volume_type  = "MANAGED"
+      comment      = "Model artifacts storage"
+    }
+    
+    resource "databricks_volume" "artifacts" {
+      name         = "artifacts"
+      catalog_name = databricks_catalog.ml_retail_prod.name
+      schema_name  = databricks_schema.favorita_forecasting.name
+      volume_type  = "MANAGED"
+      comment      = "General artifacts storage"
+    }
+    
+    # Create Secret Scope
+    resource "databricks_secret_scope" "favorita_forecasting" {
+      name = "favorita-forecasting"
+    }
+    
+    # Create Clusters
+    resource "databricks_cluster" "training_cluster" {
+      cluster_name            = "favorita-training-cluster"
+      spark_version           = "14.3.x-scala2.12"
+      node_type_id            = "i3.xlarge"
+      driver_node_type_id     = "i3.xlarge"
+      num_workers             = 4
+      auto_termination_minutes = 30
+      
+      autoscale {
+        min_workers = 2
+        max_workers = 8
+      }
+      
+      spark_conf = {
+        "spark.databricks.delta.preview.enabled" = "true"
+        "spark.sql.adaptive.enabled" = "true"
+        "spark.sql.adaptive.coalescePartitions.enabled" = "true"
+      }
+      
+      library {
+        pypi {
+          package = "kaggle"
+        }
+      }
+      
+      library {
+        pypi {
+          package = "prophet"
+        }
+      }
+      
+      library {
+        pypi {
+          package = "xgboost"
+        }
+      }
+      
+      library {
+        pypi {
+          package = "lightgbm"
+        }
+      }
+    }
+    
+    resource "databricks_cluster" "inference_cluster" {
+      cluster_name            = "favorita-inference-cluster"
+      spark_version           = "14.3.x-scala2.12"
+      node_type_id            = "i3.large"
+      driver_node_type_id     = "i3.large"
+      num_workers             = 2
+      auto_termination_minutes = 15
+      
+      autoscale {
+        min_workers = 1
+        max_workers = 4
+      }
+    }
+    
+    # Outputs
+    output "catalog_name" {
+      value = databricks_catalog.ml_retail_prod.name
+    }
+    
+    output "schema_name" {
+      value = databricks_schema.favorita_forecasting.name
+    }
+    
+    output "training_cluster_id" {
+      value = databricks_cluster.training_cluster.id
+    }
+    
+    output "inference_cluster_id" {
+      value = databricks_cluster.inference_cluster.id
+    }
+
+---
+# Docker Configuration for Custom Environments
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: docker-config
+data:
+  Dockerfile: |
+    FROM databricks/minimal-runtime:latest
+    
+    # Install system dependencies
+    USER root
+    RUN apt-get update && apt-get install -y \
+        build-essential \
+        curl \
+        git \
+        && rm -rf /var/lib/apt/lists/*
+    
+    # Switch back to databricks user
+    USER databricks
+    
+    # Install Python packages
+    RUN pip install --no-cache-dir \
+        kaggle==1.5.16 \
+        opendatasets==0.1.22 \
+        prophet==1.1.4 \
+        xgboost==1.7.6 \
+        lightgbm==4.0.0 \
+        optuna==3.3.0 \
+        great-expectations==0.17.23 \
+        pyyaml==6.0.1 \
+        fastapi==0.103.1 \
+        uvicorn==0.23.2 \
+        pydantic==2.3.0 \
+        scikit-learn==1.3.0 \
+        matplotlib==3.7.2 \
+        seaborn==0.12.2 \
+        plotly==5.15.0
+    
+    # Set environment variables
+    ENV PYTHONPATH="/databricks/python_shell/scripts:$PYTHONPATH"
+    ENV PYSPARK_PYTHON="/databricks/python/bin/python"
+    
+    # Create directories for the application
+    RUN mkdir -p /opt/favorita-forecasting
+    WORKDIR /opt/favorita-forecasting
+    
+    # Copy application code (this would be done during deployment)
+    # COPY src/ ./src/
+    # COPY config/ ./config/
+    # COPY notebooks/ ./notebooks/
+    
+    EXPOSE 8000
+    
+    # Default command
+    CMD ["python", "-m", "uvicorn", "src.inference.api:app", "--host", "0.0.0.0", "--port", "8000"]
+
+---
+# Kubernetes Deployment for API Service
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: favorita-forecasting-api
+  namespace: ml-platform
+  labels:
+    app: favorita-forecasting-api
+    version: v1
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: favorita-forecasting-api
+  template:
+    metadata:
+      labels:
+        app: favorita-forecasting-api
+        version: v1
+    spec:
+      containers:
+      - name: api
+        image: favorita-forecasting:latest
+        ports:
+        - containerPort: 8000
+        env:
+        - name: DATABRICKS_WORKSPACE_URL
+          valueFrom:
+            secretKeyRef:
+              name: databricks-secrets
+              key: workspace-url
+        - name: DATABRICKS_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: databricks-secrets
+              key: access-token
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "250m"
+          limits:
+            memory: "1Gi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 5
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: favorita-forecasting-api-service
+  namespace: ml-platform
+spec:
+  selector:
+    app: favorita-forecasting-api
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 8000
+  type: LoadBalancer

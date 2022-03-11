@@ -1,0 +1,212 @@
+# Environment Configuration for Favorita Retail Forecasting Platform
+
+# Environment Settings
+environment:
+  name: "favorita_retail_forecasting"
+  version: "2.0.0"
+  description: "Production-ready retail sales forecasting platform"
+
+# Databricks Configuration
+databricks:
+  # Catalog and Schema
+  catalog: "ml_retail_prod"
+  schema: "favorita_forecasting"
+  
+  # Compute Configuration
+  cluster:
+    spark_version: "14.3.x-scala2.12"
+    node_type_id: "i3.xlarge"
+    driver_node_type_id: "i3.xlarge"
+    num_workers: 2
+    auto_scale:
+      min_workers: 1
+      max_workers: 8
+    
+  # Unity Catalog Volumes
+  volumes:
+    raw_data: "/Volumes/ml_retail_prod/favorita_forecasting/raw_data"
+    processed_data: "/Volumes/ml_retail_prod/favorita_forecasting/processed_data"
+    models: "/Volumes/ml_retail_prod/favorita_forecasting/models"
+    artifacts: "/Volumes/ml_retail_prod/favorita_forecasting/artifacts"
+    logs: "/Volumes/ml_retail_prod/favorita_forecasting/logs"
+
+# Data Sources
+data_sources:
+  kaggle:
+    competition: "store-sales-time-series-forecasting"
+    username: "${KAGGLE_USERNAME}"
+    key: "${KAGGLE_KEY}"
+    
+  external_apis:
+    economic_indicators:
+      enabled: true
+      refresh_interval: "daily"
+    weather_data:
+      enabled: false
+      api_key: "${WEATHER_API_KEY}"
+
+# Feature Engineering
+feature_engineering:
+  # Time-based features
+  time_features:
+    lag_periods: [1, 7, 14, 28, 365]
+    rolling_windows: [7, 14, 28, 90]
+    seasonal_periods: [7, 30.5, 365.25]
+    
+  # Holiday features
+  holidays:
+    levels: ["national", "regional", "local"]
+    lead_lag_days: 3
+    interaction_terms: true
+    
+  # Economic indicators
+  economic:
+    oil_price_lags: [1, 7, 14, 30]
+    oil_price_transforms: ["log", "diff", "pct_change"]
+    
+  # Store clustering
+  store_clustering:
+    method: "kmeans"
+    n_clusters: 10
+    features: ["sales_volume", "sales_variability", "seasonality_strength"]
+
+# Model Configuration
+models:
+  # AutoML Configuration
+  automl:
+    timeout_minutes: 120
+    max_trials: 50
+    primary_metric: "rmse"
+    
+  # Custom Models
+  ensemble:
+    models:
+      - name: "random_forest"
+        enabled: true
+        hyperparameters:
+          n_estimators: [100, 200, 500]
+          max_depth: [10, 20, 30]
+          min_samples_split: [2, 5, 10]
+          
+      - name: "xgboost"
+        enabled: true
+        hyperparameters:
+          n_estimators: [100, 200, 500]
+          learning_rate: [0.01, 0.1, 0.2]
+          max_depth: [6, 8, 10]
+          
+      - name: "prophet"
+        enabled: true
+        hyperparameters:
+          seasonality_mode: ["additive", "multiplicative"]
+          yearly_seasonality: [true, false]
+          weekly_seasonality: [true, false]
+          
+  # Model Selection
+  validation:
+    method: "time_series_split"
+    n_splits: 5
+    test_size: 0.2
+    gap: 0  # Days between train and test
+
+# Inference Configuration
+inference:
+  # Batch Inference
+  batch:
+    schedule: "0 2 * * *"  # Daily at 2 AM
+    output_format: "delta"
+    partition_columns: ["date", "store_nbr"]
+    
+  # Real-time Inference
+  realtime:
+    endpoint_name: "favorita-forecasting-endpoint"
+    compute_config:
+      min_capacity: 1
+      max_capacity: 10
+      target_capacity: 2
+    timeout_seconds: 30
+    
+  # Streaming Inference
+  streaming:
+    enabled: false
+    checkpoint_location: "/tmp/favorita_streaming_checkpoint"
+    trigger_interval: "5 minutes"
+
+# Monitoring Configuration
+monitoring:
+  # Data Quality
+  data_quality:
+    enabled: true
+    validation_schedule: "0 1 * * *"  # Daily at 1 AM
+    alert_thresholds:
+      missing_data_pct: 5.0
+      schema_changes: true
+      data_drift_threshold: 0.1
+      
+  # Model Performance
+  model_performance:
+    enabled: true
+    metrics: ["rmse", "mae", "mape", "r2"]
+    alert_thresholds:
+      rmse_degradation_pct: 10.0
+      prediction_drift_threshold: 0.15
+      
+  # System Health
+  system_health:
+    enabled: true
+    metrics: ["latency", "throughput", "error_rate"]
+    alert_thresholds:
+      max_latency_ms: 1000
+      min_throughput_rps: 100
+      max_error_rate_pct: 1.0
+
+# Alerting Configuration
+alerting:
+  channels:
+    email:
+      enabled: true
+      recipients: ["ml-team@company.com"]
+    slack:
+      enabled: false
+      webhook_url: "${SLACK_WEBHOOK_URL}"
+      channel: "#ml-alerts"
+    pagerduty:
+      enabled: false
+      integration_key: "${PAGERDUTY_INTEGRATION_KEY}"
+
+# Security Configuration
+security:
+  secrets:
+    scope: "favorita-forecasting"
+    keys:
+      - "kaggle-username"
+      - "kaggle-key"
+      - "openai-api-key"
+      - "slack-webhook-url"
+      
+  permissions:
+    catalog_permissions:
+      - principal: "ml-team"
+        privileges: ["USE_CATALOG", "USE_SCHEMA", "CREATE_TABLE", "SELECT"]
+    volume_permissions:
+      - principal: "ml-team"
+        privileges: ["READ_VOLUME", "WRITE_VOLUME"]
+
+# Logging Configuration
+logging:
+  level: "INFO"
+  format: "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+  handlers:
+    - type: "file"
+      filename: "/Volumes/ml_retail_prod/favorita_forecasting/logs/application.log"
+      max_bytes: 10485760  # 10MB
+      backup_count: 5
+    - type: "databricks"
+      enabled: true
+
+# Development Settings
+development:
+  debug: false
+  sample_data_pct: 100  # Use 100% of data in production
+  cache_intermediate_results: true
+  enable_profiling: false
